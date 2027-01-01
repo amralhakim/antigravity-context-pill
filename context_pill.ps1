@@ -4,6 +4,11 @@
 # - Real Auto-Compact toggle (focus-safe paste of /compact into Antigravity.exe with 1s cancelable countdown)
 # - Optional "Only over Antigravity" auto-hide toggle
 
+# Single-instance guard so auto-launch never spawns duplicates
+$createdNew = $false
+$script:SingleMutex = New-Object System.Threading.Mutex($true, 'Local\AntigravityContextPill', [ref]$createdNew)
+if (-not $createdNew) { exit 0 }
+
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 
 Add-Type -TypeDefinition @"
@@ -745,13 +750,15 @@ function Update-Sparkline($history, $strokeBrush, $areaBrush) {
 }
 
 function Update-Context([switch]$Force) {
-    # Optional visibility guard
-    if ($script:OnlyInAgy) {
-        $fg = Get-ForegroundProcessName
-        $isSelf = ($fg -eq 'powershell' -or $fg -eq 'Antigravity')
-        $window.Visibility = if ($isSelf) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Hidden }
-    } elseif ($window.Visibility -ne [System.Windows.Visibility]::Visible) {
-        $window.Visibility = [System.Windows.Visibility]::Visible
+    # Optional visibility guard (only toggle after window is loaded so WPF never exits)
+    if ($window.IsLoaded) {
+        if ($script:OnlyInAgy) {
+            $fg = Get-ForegroundProcessName
+            $isSelf = ($fg -eq 'powershell' -or $fg -eq 'Antigravity')
+            $window.Visibility = if ($isSelf) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Hidden }
+        } elseif ($window.Visibility -ne [System.Windows.Visibility]::Visible) {
+            $window.Visibility = [System.Windows.Visibility]::Visible
+        }
     }
 
     if (-not (Test-Path $BrainDir)) { return }
@@ -927,4 +934,15 @@ $pollTimer.Interval = [TimeSpan]::FromSeconds(2)
 $pollTimer.Add_Tick({ Update-Context })
 $pollTimer.Start()
 
-[void]$window.ShowDialog()
+$window.Add_Closed({
+    $pollTimer.Stop()
+    $countdownTimer.Stop()
+    if ($script:SingleMutex) {
+        try { $script:SingleMutex.ReleaseMutex() } catch {}
+        $script:SingleMutex.Dispose()
+    }
+    [System.Windows.Threading.Dispatcher]::ExitAllFrames()
+})
+
+$window.Show()
+[System.Windows.Threading.Dispatcher]::Run()

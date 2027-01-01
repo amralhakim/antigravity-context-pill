@@ -1,7 +1,7 @@
 ﻿# Antigravity Context Pill v2 (Obsidian Glass WPF, zero external deps)
 # - Exact input_tokens + cache_read_tokens + output_tokens from transcript.jsonl tail
 # - Sparkline, cache hit %, burn rate, turns-left estimate, free space
-# - Real Auto-Compact toggle (focus-safe paste of /compact into Antigravity.exe with 3s cancelable countdown)
+# - Real Auto-Compact toggle (focus-safe paste of /compact into Antigravity.exe with 1s cancelable countdown)
 # - Optional "Only over Antigravity" auto-hide toggle
 
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
@@ -242,7 +242,7 @@ Load-Config
             </StackPanel>
         </Border>
 
-        <!-- Countdown Toast (appears only during 3s auto-compact countdown) -->
+        <!-- Countdown Toast (appears only during 1s auto-compact countdown) -->
         <Border x:Name="CountdownBar"
                 Visibility="Collapsed"
                 Margin="0,5,0,0"
@@ -252,7 +252,7 @@ Load-Config
                 BorderThickness="1"
                 Padding="10,5,8,5">
             <Grid>
-                <TextBlock x:Name="CountdownText" Text="Auto-compacting in 3s…" Foreground="#FDE68A" FontFamily="Segoe UI" FontSize="10.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                <TextBlock x:Name="CountdownText" Text="Auto-compacting in 1s…" Foreground="#FDE68A" FontFamily="Segoe UI" FontSize="10.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
                 <Button x:Name="CancelCountdownBtn" Content="Cancel" HorizontalAlignment="Right"
                         Style="{StaticResource PillBtn}" Padding="7,1,7,1" FontSize="10"
                         Background="#33F59E0B" BorderBrush="#88F59E0B" Foreground="#FEF3C7"/>
@@ -743,8 +743,8 @@ function Update-Context([switch]$Force) {
         $fg = Get-ForegroundProcessName
         if ($fg -eq 'Antigravity') {
             $script:PendingKey = $key
-            $script:CountdownSec = 3
-            $CountdownText.Text = "Auto-compacting in 3s…"
+            $script:CountdownSec = 1
+            $CountdownText.Text = "Auto-compacting in 1s…"
             $CountdownBar.Visibility = [System.Windows.Visibility]::Visible
             $countdownTimer.Start()
         }

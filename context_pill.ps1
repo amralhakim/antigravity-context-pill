@@ -1,6 +1,6 @@
 ﻿# Antigravity Context Pill v2 (Obsidian Glass WPF, zero external deps)
 # - Exact input_tokens + cache_read_tokens + output_tokens from transcript.jsonl tail
-# - Sparkline, cache hit %, burn rate, turns-left estimate, free space
+# - Sparkline, cache hit %, burn rate, msgs-left estimate (scans recent chats), free space
 # - Real Auto-Compact toggle (focus-safe paste of /compact into Antigravity.exe with 1s cancelable countdown)
 # - Optional "Only over Antigravity" auto-hide toggle
 
@@ -36,6 +36,8 @@ $script:CountdownSec = 0
 $script:LastTotal = 0
 $script:PendingKey = ''
 $script:Dragging = $false
+$script:GlobalAvgMsgTok = 0
+$script:GlobalAvgUpdatedAt = [datetime]::MinValue
 
 function Load-Config {
     foreach ($p in $CfgPaths) {
@@ -90,12 +92,102 @@ function Format-ModelName([string]$raw) {
     return $ti.ToTitleCase($s)
 }
 
+function Get-MsgDeltasFromLines($lines) {
+    $deltas = New-Object System.Collections.Generic.List[double]
+    $inMsg = $false
+    $msgStartTok = -1
+    $msgEndTok = -1
+    $lastTok = -1
+    foreach ($rawLn in $lines) {
+        $ln = $rawLn.Trim()
+        if (-not $ln.StartsWith('{')) { continue }
+        if ($ln -match '"CHECKPOINT"') {
+            if ($inMsg -and $msgStartTok -ge 0 -and $msgEndTok -gt $msgStartTok) {
+                $d = [double]($msgEndTok - $msgStartTok)
+                if ($d -gt 200 -and $d -lt 120000) { $deltas.Add($d) }
+            }
+            $inMsg = $false
+            $msgStartTok = -1
+            $msgEndTok = -1
+            $lastTok = -1
+            continue
+        }
+        if ($ln -match '"USER_INPUT"') {
+            if ($inMsg -and $msgStartTok -ge 0 -and $msgEndTok -gt $msgStartTok) {
+                $d = [double]($msgEndTok - $msgStartTok)
+                if ($d -gt 200 -and $d -lt 120000) { $deltas.Add($d) }
+            }
+            $inMsg = $true
+            $msgStartTok = $lastTok
+            $msgEndTok = -1
+            continue
+        }
+        if ($ln -notmatch '"input_tokens"') { continue }
+        try {
+            $obj = $ln | ConvertFrom-Json
+            if ($null -ne $obj.input_tokens) {
+                $inp = [int]$obj.input_tokens
+                $cache = if ($null -ne $obj.cache_read_tokens) { [int]$obj.cache_read_tokens } else { 0 }
+                $tot = $inp + $cache
+                if ($tot -gt 0) {
+                    if ($inMsg) {
+                        if ($msgStartTok -lt 0) { $msgStartTok = $tot }
+                        else { $msgEndTok = $tot }
+                    }
+                    $lastTok = $tot
+                }
+            }
+        } catch {}
+    }
+    return $deltas
+}
+
+function Refresh-GlobalAvgMsgTok {
+    if (([datetime]::UtcNow - $script:GlobalAvgUpdatedAt).TotalSeconds -lt 300 -and $script:GlobalAvgMsgTok -gt 0) {
+        return
+    }
+    $script:GlobalAvgUpdatedAt = [datetime]::UtcNow
+    if (-not (Test-Path $BrainDir)) { return }
+    try {
+        $files = New-Object System.Collections.Generic.List[object]
+        foreach ($d in [System.IO.Directory]::EnumerateDirectories($BrainDir)) {
+            $log = Join-Path $d '.system_generated\logs\transcript.jsonl'
+            if ([System.IO.File]::Exists($log)) {
+                $fi = New-Object System.IO.FileInfo $log
+                if ($fi.Length -gt 500) {
+                    $files.Add(@{ path = $log; wt = $fi.LastWriteTimeUtc; len = $fi.Length })
+                }
+            }
+        }
+        $topFiles = $files | Sort-Object { $_.wt } -Descending | Select-Object -First 8
+        $allDeltas = New-Object System.Collections.Generic.List[double]
+        foreach ($f in $topFiles) {
+            $fs = $null
+            try {
+                $fs = [System.IO.File]::Open($f.path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                $readLen = [Math]::Min($fs.Length, 262144)
+                $fs.Seek($fs.Length - $readLen, [System.IO.SeekOrigin]::Begin) | Out-Null
+                $buf = New-Object byte[] $readLen
+                $read = $fs.Read($buf, 0, $readLen)
+                $text = [System.Text.Encoding]::UTF8.GetString($buf, 0, $read)
+                $lines = $text -split "`r?`n"
+                $ds = Get-MsgDeltasFromLines $lines
+                foreach ($x in $ds) { $allDeltas.Add($x) }
+            } catch {}
+            finally { if ($fs) { $fs.Dispose() } }
+        }
+        if ($allDeltas.Count -gt 0) {
+            $script:GlobalAvgMsgTok = ($allDeltas | Measure-Object -Average).Average
+        }
+    } catch {}
+}
+
 function Get-TailMetrics($filePath) {
     $fs = $null
     try {
         $fs = [System.IO.File]::Open($filePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
         $len = $fs.Length
-        $readLen = [Math]::Min($len, 262144)
+        $readLen = [Math]::Min($len, 524288)
         if ($readLen -le 0) { return $null }
         $fs.Seek($len - $readLen, [System.IO.SeekOrigin]::Begin) | Out-Null
         $buf = New-Object byte[] $readLen
@@ -132,11 +224,13 @@ function Get-TailMetrics($filePath) {
         }
         if (-not $latest) { return $null }
         $history.Reverse()
+        $msgDeltas = Get-MsgDeltasFromLines $lines
         return @{
-            latest  = $latest
-            history = $history
-            steps   = $totalSteps
-            bytes   = $len
+            latest    = $latest
+            history   = $history
+            msgDeltas = $msgDeltas
+            steps     = $totalSteps
+            bytes     = $len
         }
     } catch {}
     finally {
@@ -216,7 +310,9 @@ Load-Config
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                 <Ellipse x:Name="StatusDot" Width="7.5" Height="7.5" Fill="#22C55E" Margin="0,0,7,0" VerticalAlignment="Center"/>
                 <TextBlock x:Name="PillPct" Text="--%" Foreground="#F8FAFC" FontFamily="Segoe UI" FontSize="11.5" FontWeight="Bold" VerticalAlignment="Center" Margin="0,0,5,0"/>
-                <TextBlock x:Name="PillTok" Text="0K/256K" Foreground="#94A3B8" FontFamily="Consolas" FontSize="10.5" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                <TextBlock x:Name="PillTok" Text="0K/256K" Foreground="#94A3B8" FontFamily="Consolas" FontSize="10.5" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                <TextBlock x:Name="PillMsgs" Text="~--m" Foreground="#34D399" FontFamily="Consolas" FontSize="10" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,7,0"
+                           ToolTip="Estimated user messages left before auto-compact"/>
 
                 <!-- Progress Track with Threshold Tick -->
                 <Grid Width="54" Height="6" VerticalAlignment="Center" Margin="0,0,8,0">
@@ -267,7 +363,7 @@ Load-Config
                 BorderBrush="#32FFFFFF"
                 BorderThickness="1"
                 Padding="14,12,14,12"
-                Width="310">
+                Width="352">
             <Border.Background>
                 <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
                     <GradientStop Color="#F6161A24" Offset="0"/>
@@ -297,26 +393,34 @@ Load-Config
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="*"/>
                     </Grid.ColumnDefinitions>
-                    <Border Grid.Column="0" Background="#12FFFFFF" CornerRadius="8" Padding="7,6,7,6" Margin="0,0,4,0">
+                    <Border Grid.Column="0" Background="#12FFFFFF" CornerRadius="8" Padding="6,6,6,6" Margin="0,0,3,0">
                         <StackPanel>
-                            <TextBlock Text="USED" Foreground="#64748B" FontSize="8.5" FontWeight="Bold"/>
-                            <TextBlock x:Name="KpiUsed" Text="0K" Foreground="#F8FAFC" FontFamily="Consolas" FontSize="12.5" FontWeight="Bold"/>
-                            <TextBlock x:Name="KpiFree" Text="256K free" Foreground="#64748B" FontSize="9"/>
+                            <TextBlock Text="USED" Foreground="#64748B" FontSize="8" FontWeight="Bold"/>
+                            <TextBlock x:Name="KpiUsed" Text="0K" Foreground="#F8FAFC" FontFamily="Consolas" FontSize="12" FontWeight="Bold"/>
+                            <TextBlock x:Name="KpiFree" Text="256K free" Foreground="#64748B" FontSize="8.5"/>
                         </StackPanel>
                     </Border>
-                    <Border Grid.Column="1" Background="#12FFFFFF" CornerRadius="8" Padding="7,6,7,6" Margin="2,0,2,0">
+                    <Border Grid.Column="1" Background="#12FFFFFF" CornerRadius="8" Padding="6,6,6,6" Margin="2,0,2,0">
                         <StackPanel>
-                            <TextBlock Text="CACHE HIT" Foreground="#64748B" FontSize="8.5" FontWeight="Bold"/>
-                            <TextBlock x:Name="KpiCache" Text="0%" Foreground="#34D399" FontFamily="Consolas" FontSize="12.5" FontWeight="Bold"/>
-                            <TextBlock x:Name="KpiCacheSub" Text="in 0 · out 0" Foreground="#64748B" FontSize="9"/>
+                            <TextBlock Text="CACHE HIT" Foreground="#64748B" FontSize="8" FontWeight="Bold"/>
+                            <TextBlock x:Name="KpiCache" Text="0%" Foreground="#34D399" FontFamily="Consolas" FontSize="12" FontWeight="Bold"/>
+                            <TextBlock x:Name="KpiCacheSub" Text="in 0 · out 0" Foreground="#64748B" FontSize="8.5"/>
                         </StackPanel>
                     </Border>
-                    <Border Grid.Column="2" Background="#12FFFFFF" CornerRadius="8" Padding="7,6,7,6" Margin="4,0,0,0">
+                    <Border Grid.Column="2" Background="#12FFFFFF" CornerRadius="8" Padding="6,6,6,6" Margin="2,0,2,0">
                         <StackPanel>
-                            <TextBlock Text="BURN / TURN" Foreground="#64748B" FontSize="8.5" FontWeight="Bold"/>
-                            <TextBlock x:Name="KpiBurn" Text="+0K" Foreground="#E2E8F0" FontFamily="Consolas" FontSize="12.5" FontWeight="Bold"/>
-                            <TextBlock x:Name="KpiEta" Text="— turns left" Foreground="#64748B" FontSize="9"/>
+                            <TextBlock Text="BURN / TURN" Foreground="#64748B" FontSize="8" FontWeight="Bold"/>
+                            <TextBlock x:Name="KpiBurn" Text="+0K" Foreground="#E2E8F0" FontFamily="Consolas" FontSize="12" FontWeight="Bold"/>
+                            <TextBlock x:Name="KpiEta" Text="— turns" Foreground="#64748B" FontSize="8.5"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Grid.Column="3" Background="#1822C55E" BorderBrush="#4422C55E" BorderThickness="1" CornerRadius="8" Padding="6,5,6,5" Margin="3,0,0,0" x:Name="KpiMsgsCard">
+                        <StackPanel>
+                            <TextBlock Text="MSGS LEFT" Foreground="#94A3B8" FontSize="8" FontWeight="Bold"/>
+                            <TextBlock x:Name="KpiMsgs" Text="~--" Foreground="#34D399" FontFamily="Consolas" FontSize="12" FontWeight="Bold"/>
+                            <TextBlock x:Name="KpiMsgsSub" Text="avg —/msg" Foreground="#94A3B8" FontSize="8.5"/>
                         </StackPanel>
                     </Border>
                 </Grid>
@@ -328,8 +432,8 @@ Load-Config
                             <TextBlock Text="RECENT GROWTH (last 14 turns)" Foreground="#64748B" FontSize="8.5" FontWeight="Bold"/>
                             <TextBlock x:Name="SparkRange" Text="0K → 0K" HorizontalAlignment="Right" Foreground="#94A3B8" FontFamily="Consolas" FontSize="9"/>
                         </Grid>
-                        <Canvas x:Name="SparkCanvas" Height="36" Width="264" ClipToBounds="True">
-                            <Line x:Name="SparkThreshLine" X1="0" X2="264" Y1="12" Y2="12" Stroke="#66F59E0B" StrokeThickness="1" StrokeDashArray="3,2"/>
+                        <Canvas x:Name="SparkCanvas" Height="36" Width="306" ClipToBounds="True">
+                            <Line x:Name="SparkThreshLine" X1="0" X2="306" Y1="12" Y2="12" Stroke="#66F59E0B" StrokeThickness="1" StrokeDashArray="3,2"/>
                             <Polygon x:Name="SparkArea" Fill="#2622C55E"/>
                             <Polyline x:Name="SparkLine" Stroke="#22C55E" StrokeThickness="1.8"/>
                         </Canvas>
@@ -384,6 +488,7 @@ $PillBorder          = $window.FindName('PillBorder')
 $StatusDot           = $window.FindName('StatusDot')
 $PillPct             = $window.FindName('PillPct')
 $PillTok             = $window.FindName('PillTok')
+$PillMsgs            = $window.FindName('PillMsgs')
 $ProgressFill        = $window.FindName('ProgressFill')
 $ThreshTick          = $window.FindName('ThreshTick')
 $AutoPillBtn         = $window.FindName('AutoPillBtn')
@@ -401,6 +506,9 @@ $KpiCache            = $window.FindName('KpiCache')
 $KpiCacheSub         = $window.FindName('KpiCacheSub')
 $KpiBurn             = $window.FindName('KpiBurn')
 $KpiEta              = $window.FindName('KpiEta')
+$KpiMsgs             = $window.FindName('KpiMsgs')
+$KpiMsgsSub          = $window.FindName('KpiMsgsSub')
+$KpiMsgsCard         = $window.FindName('KpiMsgsCard')
 $SparkRange          = $window.FindName('SparkRange')
 $SparkThreshLine     = $window.FindName('SparkThreshLine')
 $SparkArea           = $window.FindName('SparkArea')
@@ -431,10 +539,17 @@ $bDark      = $bc.ConvertFromString('#11141B')
 $bEmerald   = $bc.ConvertFromString('#34D399')
 $bMuted     = $bc.ConvertFromString('#94A3B8')
 
+$bMsgsBgOk  = $bc.ConvertFromString('#1822C55E')
+$bMsgsBrdOk = $bc.ConvertFromString('#4422C55E')
+$bMsgsBgW   = $bc.ConvertFromString('#22F59E0B')
+$bMsgsBrdW  = $bc.ConvertFromString('#55F59E0B')
+$bMsgsBgR   = $bc.ConvertFromString('#24EF4444')
+$bMsgsBrdR  = $bc.ConvertFromString('#66EF4444')
+
 # Initial position: top-center right under the Windhawk notch
 $screenW = [System.Windows.SystemParameters]::PrimaryScreenWidth
 $window.Top = 52
-$window.Left = [Math]::Max(0, ($screenW / 2) - 155)
+$window.Left = [Math]::Max(0, ($screenW / 2) - 185)
 
 function Sync-Controls {
     $AutoCheck.IsChecked = $script:AutoCompact
@@ -595,7 +710,7 @@ $ExpandBtn.Add_Click({
 $CloseBtn.Add_Click({ $window.Close() })
 
 function Update-Sparkline($history, $strokeBrush, $areaBrush) {
-    $w = 264.0
+    $w = 306.0
     $h = 34.0
     $n = $history.Count
     if ($n -lt 2) {
@@ -690,9 +805,47 @@ function Update-Context([switch]$Force) {
     $leftToTarget = [Math]::Max(0, $targetTok - $total)
     $etaStr = if ($avgBurn -gt 100 -and $leftToTarget -gt 0) { "~$([int][Math]::Ceiling($leftToTarget / $avgBurn)) turns left" } elseif ($leftToTarget -le 0) { "at limit" } else { "steady" }
 
+    # Estimate messages left from active chat's real USER_INPUT deltas, with global recent-chat fallback
+    Refresh-GlobalAvgMsgTok
+    $msgDeltas = $m.msgDeltas
+    $localAvgMsg = if ($msgDeltas -and $msgDeltas.Count -gt 0) { ($msgDeltas | Measure-Object -Average).Average } else { 0 }
+    if ($msgDeltas -and $msgDeltas.Count -ge 2) {
+        $avgMsgTok = $localAvgMsg
+        $msgSrc = "this chat ($($msgDeltas.Count) msgs)"
+    } elseif ($localAvgMsg -gt 0 -and $script:GlobalAvgMsgTok -gt 0) {
+        $avgMsgTok = ($localAvgMsg + $script:GlobalAvgMsgTok) / 2.0
+        $msgSrc = "blended w/ history"
+    } elseif ($script:GlobalAvgMsgTok -gt 0) {
+        $avgMsgTok = $script:GlobalAvgMsgTok
+        $msgSrc = "recent chats avg"
+    } elseif ($avgBurn -gt 200) {
+        $avgMsgTok = $avgBurn * 2.0
+        $msgSrc = "est. from burn"
+    } else {
+        $avgMsgTok = 0
+        $msgSrc = "collecting data"
+    }
+    $leftToCeil = [Math]::Max(0, $Ceiling - $total)
+    if ($avgMsgTok -gt 200) {
+        $msgsLeft = [int][Math]::Floor($leftToTarget / $avgMsgTok)
+        $msgsLeftCeil = [int][Math]::Floor($leftToCeil / $avgMsgTok)
+        $avgMsgK = [Math]::Round($avgMsgTok / 1000, 1)
+        $pillMsgStr = if ($leftToTarget -le 0) { "0m" } else { "~${msgsLeft}m" }
+        $kpiMsgStr = if ($leftToTarget -le 0) { "0" } else { "~$msgsLeft" }
+        $kpiMsgSubStr = "avg ${avgMsgK}K/msg"
+        $msgTip = "Avg ${avgMsgK}K tokens/msg ($msgSrc)`n~$msgsLeft msgs to $($script:ThresholdPct)% · ~$msgsLeftCeil msgs to 256K"
+    } else {
+        $pillMsgStr = "~--m"
+        $kpiMsgStr = "~--"
+        $kpiMsgSubStr = "scanning…"
+        $msgTip = "Scanning recent transcripts for average tokens/message…"
+    }
+
     # Pill updates
     $PillPct.Text = "$pctInt%"
     $PillTok.Text = "${kTotal}K/256K"
+    $PillMsgs.Text = $pillMsgStr
+    $PillMsgs.ToolTip = $msgTip
     $fillW = [Math]::Max(3, [Math]::Min(54, ($pct / 100.0) * 54))
     $ProgressFill.Width = $fillW
 
@@ -704,6 +857,9 @@ function Update-Context([switch]$Force) {
     $KpiCacheSub.Text = "in $([Math]::Round($u.input/1000,1))K · out $($u.output)"
     $KpiBurn.Text = "+${burnK}K"
     $KpiEta.Text = $etaStr
+    $KpiMsgs.Text = $kpiMsgStr
+    $KpiMsgsSub.Text = $kpiMsgSubStr
+    $KpiMsgsCard.ToolTip = $msgTip
     $DetailMeta.Text = "Chat $($latestId.Substring(0,8))… · step $($m.steps)"
 
     $isDanger = $pct -ge 85
@@ -713,6 +869,10 @@ function Update-Context([switch]$Force) {
         $StatusDot.Fill = $bRed
         $ProgressFill.Background = $bRed
         $PillBorder.BorderBrush = $bBorderRed
+        $PillMsgs.Foreground = $bRed
+        $KpiMsgs.Foreground = $bRed
+        $KpiMsgsCard.Background = $bMsgsBgR
+        $KpiMsgsCard.BorderBrush = $bMsgsBrdR
         $CompactBtn.Background = $bRed
         $CompactBtn.Foreground = $bLight
         Update-Sparkline $hist $bRed $bRedArea
@@ -720,6 +880,10 @@ function Update-Context([switch]$Force) {
         $StatusDot.Fill = $bAmber
         $ProgressFill.Background = $bAmber
         $PillBorder.BorderBrush = $bBorderWarn
+        $PillMsgs.Foreground = $bAmber
+        $KpiMsgs.Foreground = $bAmber
+        $KpiMsgsCard.Background = $bMsgsBgW
+        $KpiMsgsCard.BorderBrush = $bMsgsBrdW
         $CompactBtn.Background = $bAmber
         $CompactBtn.Foreground = $bDark
         Update-Sparkline $hist $bAmber $bAmberArea
@@ -727,6 +891,10 @@ function Update-Context([switch]$Force) {
         $StatusDot.Fill = $bGreen
         $ProgressFill.Background = $bGreen
         $PillBorder.BorderBrush = $bBorderOk
+        $PillMsgs.Foreground = $bEmerald
+        $KpiMsgs.Foreground = $bEmerald
+        $KpiMsgsCard.Background = $bMsgsBgOk
+        $KpiMsgsCard.BorderBrush = $bMsgsBrdOk
         $CompactBtn.Background = $bBtnOk
         $CompactBtn.Foreground = $bLight
         Update-Sparkline $hist $bGreen $bGreenArea

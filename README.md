@@ -6,10 +6,10 @@ Sits as an always-on-top Obsidian Glass pill near the top of your screen, readin
 
 ## Features
 
-- **Exact live token meter:** Shows `%`, `used/256K`, status dot (green → amber → red), and progress bar with threshold tick mark.
+- **Exact live token meter:** Shows `%`, `used/256K`, **`~Nm` msgs left**, status dot (green → amber → red), and progress bar with threshold tick mark.
 - **Real Auto-Compact (`AUTO` / `MANUAL`):** When your active chat crosses your threshold (`50%`–`90%`) **and Antigravity is the focused window**, it displays a **1-second cancelable countdown**, then sends `/compact` + `Enter` with a 90s cooldown so it never loops or types into other apps.
 - **Expanded Obsidian Glass drawer (`▾`):**
-  - **KPIs:** `USED / free`, `CACHE HIT %` (`in` / `out`), and `BURN / TURN` (`~X turns left` to your limit).
+  - **KPIs:** `USED / free`, `CACHE HIT %` (`in` / `out`), `BURN / TURN` (`~X turns`), and **`MSGS LEFT`** (scans `USER_INPUT` deltas in the active chat with an 8-chat historical average fallback; hover for `to threshold` vs `to 256K`).
   - **Sparkline chart:** Live growth over the last 14 turns with a dashed threshold line.
   - **Auto-compacts counter**, **`Only over Antigravity`** auto-hide toggle, **`Copy /compact`**, and **`Compact Now`**.
 - **Draggable** anywhere on screen.

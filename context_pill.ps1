@@ -483,9 +483,13 @@ function Send-AutoCompact {
     }
     try {
         [System.Windows.Clipboard]::SetText('/compact')
-        Start-Sleep -Milliseconds 60
-        [System.Windows.Forms.SendKeys]::SendWait('^v')
         Start-Sleep -Milliseconds 80
+        [System.Windows.Forms.SendKeys]::SendWait('^v')
+        # Antigravity opens a slash-command popup on /compact:
+        # 1st Enter selects the /compact command, 2nd Enter submits it.
+        Start-Sleep -Milliseconds 220
+        [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+        Start-Sleep -Milliseconds 180
         [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
         $script:CompactCount += 1
         $script:LastCompactAt = [datetime]::UtcNow

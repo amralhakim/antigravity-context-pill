@@ -33,6 +33,9 @@ $script:SidecarHost = '127.0.0.1'
 $script:SidecarToken = ''
 $script:SidecarInfoWrite = [datetime]::MinValue
 $script:LastSidecarSig = ''
+$script:Polling = $false
+$script:MetricsCacheKey = ''
+$script:MetricsCacheVal = $null
 $script:ThresholdPct = 70
 $script:AlertEnabled = $true
 $script:AutoCompact = $true
@@ -129,7 +132,7 @@ function Get-SidecarTelemetry {
             'Authorization'   = "Bearer $($script:SidecarToken)"
         }
         $uri = "http://$($script:SidecarHost):$($script:SidecarPort)/api/telemetry"
-        $res = Invoke-RestMethod -Uri $uri -Headers $headers -TimeoutSec 2 -ErrorAction Stop
+        $res = Invoke-RestMethod -Uri $uri -Headers $headers -TimeoutSec 1 -ErrorAction Stop
         if (-not $res -or -not $res.context) { return $null }
 
         # Pick the chat with the newest lastUserViewTime (tie-break by lastModifiedTime)
@@ -150,7 +153,7 @@ function Get-SidecarTelemetry {
                     'Content-Type'    = 'application/json'
                 }
                 $body = @{ cascadeId = [string]$best.cascadeId } | ConvertTo-Json -Compress
-                $res2 = Invoke-RestMethod -Method POST -Uri $uri -Headers $postHeaders -Body $body -TimeoutSec 2 -ErrorAction Stop
+                $res2 = Invoke-RestMethod -Method POST -Uri $uri -Headers $postHeaders -Body $body -TimeoutSec 1 -ErrorAction Stop
                 if ($res2 -and $res2.context) { $res = $res2 }
             }
         }
@@ -834,6 +837,9 @@ function Update-Sparkline($history, $strokeBrush, $areaBrush) {
 }
 
 function Update-Context([switch]$Force) {
+    if ($script:Polling -and -not $Force) { return }
+    $script:Polling = $true
+    try {
     # Optional visibility guard (only toggle after window is loaded so WPF never exits)
     if ($window.IsLoaded) {
         if ($script:OnlyInAgy) {
@@ -863,8 +869,18 @@ function Update-Context([switch]$Force) {
         $script:LastSidecarSig = $sig
         if ([System.IO.File]::Exists($candidate)) {
             $latestFile = $candidate
-            $latestTime = [System.IO.File]::GetLastWriteTimeUtc($candidate)
-            $m = Get-TailMetrics $candidate
+            $fi = New-Object System.IO.FileInfo $candidate
+            $latestTime = $fi.LastWriteTimeUtc
+            $mKey = "$latestId|$($fi.Length)|$($latestTime.Ticks)"
+            if ($mKey -eq $script:MetricsCacheKey -and $script:MetricsCacheVal) {
+                $m = $script:MetricsCacheVal
+            } else {
+                $m = Get-TailMetrics $candidate
+                if ($m) {
+                    $script:MetricsCacheKey = $mKey
+                    $script:MetricsCacheVal = $m
+                }
+            }
         }
         $ceil = $sc.ceiling
         $total = $sc.total
@@ -1050,13 +1066,16 @@ function Update-Context([switch]$Force) {
             $countdownTimer.Start()
         }
     }
+    } finally {
+        $script:Polling = $false
+    }
 }
 
 Sync-Controls
 Update-Context -Force
 
 $pollTimer = New-Object System.Windows.Threading.DispatcherTimer
-$pollTimer.Interval = [TimeSpan]::FromSeconds(2)
+$pollTimer.Interval = [TimeSpan]::FromMilliseconds(450)
 $pollTimer.Add_Tick({ Update-Context })
 $pollTimer.Start()
 

@@ -21,11 +21,18 @@ public static class WinApi {
 "@
 
 $BrainDir = Join-Path $env:USERPROFILE '.gemini\antigravity\brain'
+$SidecarInfoPath = Join-Path $env:USERPROFILE '.gemini\antigravity\sidecar_data\context-monitor\server_info.json'
 $CfgPaths = @(
     (Join-Path $env:USERPROFILE '.gemini\antigravity\sidecar_data\context-monitor\compact-helper.json'),
     (Join-Path $env:USERPROFILE '.gemini\hangar\context-pill\config.json')
 )
 $Ceiling = 256000
+$script:ActiveCeiling = 256000
+$script:SidecarPort = 0
+$script:SidecarHost = '127.0.0.1'
+$script:SidecarToken = ''
+$script:SidecarInfoWrite = [datetime]::MinValue
+$script:LastSidecarSig = ''
 $script:ThresholdPct = 70
 $script:AlertEnabled = $true
 $script:AutoCompact = $true
@@ -95,6 +102,59 @@ function Format-ModelName([string]$raw) {
     $s = $raw -replace '-', ' '
     $ti = (Get-Culture).TextInfo
     return $ti.ToTitleCase($s)
+}
+
+function Format-Ceiling([int]$c) {
+    if ($c -ge 1000000) {
+        $m = [Math]::Round($c / 1000000.0, 1)
+        return "$(if ($m -eq [Math]::Floor($m)) { [int]$m } else { $m })M"
+    }
+    return "$([int][Math]::Round($c / 1000.0))K"
+}
+
+function Get-SidecarTelemetry {
+    try {
+        if (-not [System.IO.File]::Exists($SidecarInfoPath)) { return $null }
+        $wt = [System.IO.File]::GetLastWriteTimeUtc($SidecarInfoPath)
+        if ($wt -ne $script:SidecarInfoWrite -or $script:SidecarPort -le 0) {
+            $info = Get-Content $SidecarInfoPath -Raw | ConvertFrom-Json
+            if (-not $info -or -not $info.port -or -not $info.token) { return $null }
+            $script:SidecarHost = if ($info.host) { [string]$info.host } else { '127.0.0.1' }
+            $script:SidecarPort = [int]$info.port
+            $script:SidecarToken = [string]$info.token
+            $script:SidecarInfoWrite = $wt
+        }
+        $headers = @{
+            'x-sidecar-token' = $script:SidecarToken
+            'Authorization'   = "Bearer $($script:SidecarToken)"
+        }
+        $uri = "http://$($script:SidecarHost):$($script:SidecarPort)/api/telemetry"
+        $res = Invoke-RestMethod -Uri $uri -Headers $headers -TimeoutSec 2 -ErrorAction Stop
+        if (-not $res -or -not $res.context) { return $null }
+        $cid = if ($res.session -and $res.session.cascadeId) { [string]$res.session.cascadeId } else { '' }
+        $title = if ($res.session -and $res.session.title) { [string]$res.session.title } else { '' }
+        $steps = if ($res.session -and $null -ne $res.session.stepCount) { [int]$res.session.stepCount } else { 0 }
+        $tot = [int]$res.context.totalUsedTokens
+        $ceil = if ([int]$res.context.ceilingTokens -gt 0) { [int]$res.context.ceilingTokens } else { $Ceiling }
+        $ru = $res.context.rawUsage
+        $inp = if ($ru -and $null -ne $ru.inputTokens) { [int]$ru.inputTokens } else { 0 }
+        $cache = if ($ru -and $null -ne $ru.cacheReadTokens) { [int]$ru.cacheReadTokens } else { 0 }
+        $out = if ($ru -and $null -ne $ru.outputTokens) { [int]$ru.outputTokens } else { 0 }
+        $mlabel = if ($res.model -and $res.model.badgeLabel) { [string]$res.model.badgeLabel } elseif ($res.model -and $res.model.label) { [string]$res.model.label } else { '' }
+        return @{
+            cascadeId  = $cid
+            title      = $title
+            steps      = $steps
+            total      = $tot
+            ceiling    = $ceil
+            input      = $inp
+            cache      = $cache
+            output     = $out
+            modelLabel = $mlabel
+        }
+    } catch {
+        return $null
+    }
 }
 
 function Get-MsgDeltasFromLines($lines) {
@@ -724,8 +784,9 @@ function Update-Sparkline($history, $strokeBrush, $areaBrush) {
         return
     }
     $vals = @($history | ForEach-Object { [double]$_.total })
-    $maxV = [Math]::Max(([double]$Ceiling * ($script:ThresholdPct / 100.0) * 1.08), (($vals | Measure-Object -Maximum).Maximum * 1.08))
-    if ($maxV -le 0) { $maxV = $Ceiling }
+    $curCeil = if ($script:ActiveCeiling -gt 0) { $script:ActiveCeiling } else { $Ceiling }
+    $maxV = [Math]::Max(([double]$curCeil * ($script:ThresholdPct / 100.0) * 1.08), (($vals | Measure-Object -Maximum).Maximum * 1.08))
+    if ($maxV -le 0) { $maxV = $curCeil }
     $pts = New-Object System.Windows.Media.PointCollection
     $areaPts = New-Object System.Windows.Media.PointCollection
     $areaPts.Add((New-Object System.Windows.Point(0, $h)))
@@ -741,7 +802,7 @@ function Update-Sparkline($history, $strokeBrush, $areaBrush) {
     $SparkLine.Stroke = $strokeBrush
     $SparkArea.Points = $areaPts
     $SparkArea.Fill = $areaBrush
-    $ty = $h - [Math]::Max(2, [Math]::Min($h - 1, (($Ceiling * ($script:ThresholdPct / 100.0)) / $maxV) * $h))
+    $ty = $h - [Math]::Max(2, [Math]::Min($h - 1, (($curCeil * ($script:ThresholdPct / 100.0)) / $maxV) * $h))
     $SparkThreshLine.Y1 = $ty
     $SparkThreshLine.Y2 = $ty
     $firstK = [Math]::Round($vals[0] / 1000, 1)
@@ -761,46 +822,86 @@ function Update-Context([switch]$Force) {
         }
     }
 
-    if (-not (Test-Path $BrainDir)) { return }
+    # Primary: exact live telemetry from Antigravity Context Monitor sidecar (exact active chat + exact ceiling)
+    $sc = Get-SidecarTelemetry
     $latestFile = $null
     $latestTime = [datetime]::MinValue
     $latestId = ''
-    foreach ($d in [System.IO.Directory]::EnumerateDirectories($BrainDir)) {
-        $log = Join-Path $d '.system_generated\logs\transcript.jsonl'
-        if ([System.IO.File]::Exists($log)) {
-            $wt = [System.IO.File]::GetLastWriteTimeUtc($log)
-            if ($wt -gt $latestTime) {
-                $latestTime = $wt
-                $latestFile = $log
-                $latestId = Split-Path $d -Leaf
+    $chatTitle = ''
+    $m = $null
+
+    if ($sc -and $sc.cascadeId) {
+        $latestId = $sc.cascadeId
+        $chatTitle = $sc.title
+        $candidate = Join-Path $BrainDir "$latestId\.system_generated\logs\transcript.jsonl"
+        $sig = "$latestId|$($sc.total)|$($sc.ceiling)|$($sc.steps)|$($script:ThresholdPct)"
+        if (-not $Force -and $sig -eq $script:LastSidecarSig) { return }
+        $script:LastSidecarSig = $sig
+        if ([System.IO.File]::Exists($candidate)) {
+            $latestFile = $candidate
+            $latestTime = [System.IO.File]::GetLastWriteTimeUtc($candidate)
+            $m = Get-TailMetrics $candidate
+        }
+        $ceil = $sc.ceiling
+        $total = $sc.total
+        $uInp = $sc.input
+        $uCache = $sc.cache
+        $uOut = $sc.output
+        $steps = $sc.steps
+        $modelLabel = if ($sc.modelLabel) { $sc.modelLabel } elseif ($m) { Format-ModelName $m.latest.model } else { 'Active Model' }
+        $hist = if ($m) { $m.history } else { New-Object System.Collections.Generic.List[object] }
+        $msgDeltas = if ($m) { $m.msgDeltas } else { $null }
+        $script:ActiveConvId = $latestId
+        $script:LastWrite = $latestTime
+    } else {
+        # Fallback: latest written transcript.jsonl
+        if (-not (Test-Path $BrainDir)) { return }
+        foreach ($d in [System.IO.Directory]::EnumerateDirectories($BrainDir)) {
+            $log = Join-Path $d '.system_generated\logs\transcript.jsonl'
+            if ([System.IO.File]::Exists($log)) {
+                $wt = [System.IO.File]::GetLastWriteTimeUtc($log)
+                if ($wt -gt $latestTime) {
+                    $latestTime = $wt
+                    $latestFile = $log
+                    $latestId = Split-Path $d -Leaf
+                }
             }
         }
+        if (-not $latestFile) { return }
+        $len = (New-Object System.IO.FileInfo $latestFile).Length
+        if (-not $Force -and $latestId -eq $script:ActiveConvId -and $latestTime -eq $script:LastWrite -and $len -eq $script:LastBytes) {
+            return
+        }
+        $m = Get-TailMetrics $latestFile
+        if (-not $m) { return }
+        $script:ActiveConvId = $latestId
+        $script:LastWrite = $latestTime
+        $script:LastBytes = $len
+        $u = $m.latest
+        $ceil = if ($script:ActiveCeiling -gt 0) { $script:ActiveCeiling } else { $Ceiling }
+        $total = [int]$u.total
+        $uInp = $u.input
+        $uCache = $u.cache
+        $uOut = $u.output
+        $steps = $m.steps
+        $modelLabel = Format-ModelName $u.model
+        $hist = $m.history
+        $msgDeltas = $m.msgDeltas
     }
-    if (-not $latestFile) { return }
-    $len = (New-Object System.IO.FileInfo $latestFile).Length
-    if (-not $Force -and $latestId -eq $script:ActiveConvId -and $latestTime -eq $script:LastWrite -and $len -eq $script:LastBytes) {
-        return
-    }
-    $m = Get-TailMetrics $latestFile
-    if (-not $m) { return }
 
-    $script:ActiveConvId = $latestId
-    $script:LastWrite = $latestTime
-    $script:LastBytes = $len
-
-    $u = $m.latest
-    $total = [int]$u.total
+    $script:ActiveCeiling = $ceil
+    $ceilFmt = Format-Ceiling $ceil
     $prevTotal = $script:LastTotal
     $script:LastTotal = $total
 
-    $pct = [Math]::Round(($total / $Ceiling) * 100, 1)
+    $pct = if ($ceil -gt 0) { [Math]::Round(($total / $ceil) * 100, 1) } else { 0 }
     $pctInt = [int][Math]::Round($pct)
     $kTotal = [Math]::Round($total / 1000, 1)
-    $kFree = [Math]::Max(0, [Math]::Round(($Ceiling - $total) / 1000, 1))
-    $cachePct = if ($total -gt 0) { [Math]::Round(($u.cache / $total) * 100, 0) } else { 0 }
+    $kFree = [Math]::Max(0, [Math]::Round(($ceil - $total) / 1000, 1))
+    $rawSum = $uInp + $uCache
+    $cachePct = if ($rawSum -gt 0) { [Math]::Round(($uCache / $rawSum) * 100, 0) } else { 0 }
 
     # Burn rate over last 5 turns (ignoring compaction drops)
-    $hist = $m.history
     $deltas = @()
     for ($i = [Math]::Max(1, $hist.Count - 6); $i -lt $hist.Count; $i++) {
         $diff = [double]$hist[$i].total - [double]$hist[$i - 1].total
@@ -808,13 +909,12 @@ function Update-Context([switch]$Force) {
     }
     $avgBurn = if ($deltas.Count -gt 0) { ($deltas | Measure-Object -Average).Average } else { 0 }
     $burnK = [Math]::Round($avgBurn / 1000, 1)
-    $targetTok = $Ceiling * ($script:ThresholdPct / 100.0)
+    $targetTok = $ceil * ($script:ThresholdPct / 100.0)
     $leftToTarget = [Math]::Max(0, $targetTok - $total)
     $etaStr = if ($avgBurn -gt 100 -and $leftToTarget -gt 0) { "~$([int][Math]::Ceiling($leftToTarget / $avgBurn)) turns left" } elseif ($leftToTarget -le 0) { "at limit" } else { "steady" }
 
     # Estimate messages left from active chat's real USER_INPUT deltas, with global recent-chat fallback
     Refresh-GlobalAvgMsgTok
-    $msgDeltas = $m.msgDeltas
     $localAvgMsg = if ($msgDeltas -and $msgDeltas.Count -gt 0) { ($msgDeltas | Measure-Object -Average).Average } else { 0 }
     if ($msgDeltas -and $msgDeltas.Count -ge 2) {
         $avgMsgTok = $localAvgMsg
@@ -832,7 +932,7 @@ function Update-Context([switch]$Force) {
         $avgMsgTok = 0
         $msgSrc = "collecting data"
     }
-    $leftToCeil = [Math]::Max(0, $Ceiling - $total)
+    $leftToCeil = [Math]::Max(0, $ceil - $total)
     if ($avgMsgTok -gt 200) {
         $msgsLeft = [int][Math]::Floor($leftToTarget / $avgMsgTok)
         $msgsLeftCeil = [int][Math]::Floor($leftToCeil / $avgMsgTok)
@@ -840,7 +940,7 @@ function Update-Context([switch]$Force) {
         $pillMsgStr = if ($leftToTarget -le 0) { "0m" } else { "~${msgsLeft}m" }
         $kpiMsgStr = if ($leftToTarget -le 0) { "0" } else { "~$msgsLeft" }
         $kpiMsgSubStr = "avg ${avgMsgK}K/msg"
-        $msgTip = "Avg ${avgMsgK}K tokens/msg ($msgSrc)`n~$msgsLeft msgs to $($script:ThresholdPct)% · ~$msgsLeftCeil msgs to 256K"
+        $msgTip = "Avg ${avgMsgK}K tokens/msg ($msgSrc)`n~$msgsLeft msgs to $($script:ThresholdPct)% · ~$msgsLeftCeil msgs to $ceilFmt"
     } else {
         $pillMsgStr = "~--m"
         $kpiMsgStr = "~--"
@@ -850,24 +950,25 @@ function Update-Context([switch]$Force) {
 
     # Pill updates
     $PillPct.Text = "$pctInt%"
-    $PillTok.Text = "${kTotal}K/256K"
+    $PillTok.Text = "${kTotal}K/$ceilFmt"
     $PillMsgs.Text = $pillMsgStr
     $PillMsgs.ToolTip = $msgTip
     $fillW = [Math]::Max(3, [Math]::Min(54, ($pct / 100.0) * 54))
     $ProgressFill.Width = $fillW
 
     # Drawer KPIs
-    $DetailModelBadge.Text = Format-ModelName $u.model
+    $DetailModelBadge.Text = $modelLabel
     $KpiUsed.Text = "${kTotal}K"
     $KpiFree.Text = "${kFree}K free"
     $KpiCache.Text = "${cachePct}%"
-    $KpiCacheSub.Text = "in $([Math]::Round($u.input/1000,1))K · out $($u.output)"
+    $KpiCacheSub.Text = "in $([Math]::Round($uInp/1000,1))K · out $uOut"
     $KpiBurn.Text = "+${burnK}K"
     $KpiEta.Text = $etaStr
     $KpiMsgs.Text = $kpiMsgStr
     $KpiMsgsSub.Text = $kpiMsgSubStr
     $KpiMsgsCard.ToolTip = $msgTip
-    $DetailMeta.Text = "Chat $($latestId.Substring(0,8))… · step $($m.steps)"
+    $metaName = if ($chatTitle) { if ($chatTitle.Length -gt 22) { $chatTitle.Substring(0,22) + '…' } else { $chatTitle } } else { "Chat $($latestId.Substring(0,8))…" }
+    $DetailMeta.Text = "$metaName · step $steps"
 
     $isDanger = $pct -ge 85
     $isWarn = $pct -ge $script:ThresholdPct

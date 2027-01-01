@@ -131,6 +131,29 @@ function Get-SidecarTelemetry {
         $uri = "http://$($script:SidecarHost):$($script:SidecarPort)/api/telemetry"
         $res = Invoke-RestMethod -Uri $uri -Headers $headers -TimeoutSec 2 -ErrorAction Stop
         if (-not $res -or -not $res.context) { return $null }
+
+        # Pick the chat with the newest lastUserViewTime (tie-break by lastModifiedTime)
+        # so switching chats in Antigravity immediately switches the pill even without touching the sidecar tab.
+        if ($res.sessions -and $res.sessions.Count -gt 0) {
+            $best = $res.sessions |
+                Where-Object { $_.cascadeId } |
+                Sort-Object -Property @(
+                    @{ Expression = { if ($_.lastUserViewTime) { [datetime]::Parse($_.lastUserViewTime).ToUniversalTime() } else { [datetime]::MinValue } }; Descending = $true },
+                    @{ Expression = { if ($_.lastModifiedTime) { [datetime]::Parse($_.lastModifiedTime).ToUniversalTime() } else { [datetime]::MinValue } }; Descending = $true }
+                ) |
+                Select-Object -First 1
+            $curId = if ($res.session -and $res.session.cascadeId) { [string]$res.session.cascadeId } else { '' }
+            if ($best -and [string]$best.cascadeId -ne $curId) {
+                $postHeaders = @{
+                    'x-sidecar-token' = $script:SidecarToken
+                    'Authorization'   = "Bearer $($script:SidecarToken)"
+                    'Content-Type'    = 'application/json'
+                }
+                $body = @{ cascadeId = [string]$best.cascadeId } | ConvertTo-Json -Compress
+                $res2 = Invoke-RestMethod -Method POST -Uri $uri -Headers $postHeaders -Body $body -TimeoutSec 2 -ErrorAction Stop
+                if ($res2 -and $res2.context) { $res = $res2 }
+            }
+        }
         $cid = if ($res.session -and $res.session.cascadeId) { [string]$res.session.cascadeId } else { '' }
         $title = if ($res.session -and $res.session.title) { [string]$res.session.title } else { '' }
         $steps = if ($res.session -and $null -ne $res.session.stepCount) { [int]$res.session.stepCount } else { 0 }
@@ -822,6 +845,7 @@ function Update-Context([switch]$Force) {
         }
     }
 
+    $prevConvId = $script:ActiveConvId
     # Primary: exact live telemetry from Antigravity Context Monitor sidecar (exact active chat + exact ceiling)
     $sc = Get-SidecarTelemetry
     $latestFile = $null
@@ -1014,7 +1038,8 @@ function Update-Context([switch]$Force) {
         if ($script:LastCompactedKey -eq $key) { $script:LastCompactedKey = '' }
     }
     $cooldownOk = (([datetime]::UtcNow - $script:LastCompactAt).TotalSeconds -ge 90)
-    $justIncreased = ($total -gt $prevTotal -or $Force)
+    $sameConv = ($latestId -eq $prevConvId)
+    $justIncreased = ($sameConv -and ($total -gt $prevTotal -or $Force))
     if ($script:AutoCompact -and $isWarn -and $cooldownOk -and $script:LastCompactedKey -ne $key -and -not $countdownTimer.IsEnabled -and $justIncreased) {
         $fg = Get-ForegroundProcessName
         if ($fg -eq 'Antigravity') {
